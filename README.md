@@ -1,0 +1,127 @@
+# seedhunt-gpu — 12-word Electrum seed hunter, CUDA version
+
+Same search as `seedhunt-cpu`, one candidate per GPU thread. No dependencies beyond CUDA.
+
+```
+12 words -> Electrum version check -> PBKDF2-HMAC-SHA512 (2048 rounds)
+         -> BIP32 m/84'/0'/0'/0/0 -> secp256k1 -> SHA-256 -> RIPEMD-160 -> compare 20 bytes
+```
+
+All the crypto (SHA-512, SHA-256, RIPEMD-160, HMAC, PBKDF2, secp256k1 with a precomputed
+fixed-base table) is written inline in the `.cu` file.
+
+## Build
+
+Check what card you have:
+
+```bash
+nvidia-smi --query-gpu=name,compute_cap --format=csv
+```
+
+Then pick the arch flag to match:
+
+| card | compute capability | flag |
+|---|---|---|
+| GTX 1070 / 1080 (Pascal) | 6.1 | `-arch=sm_61` |
+| T500, GTX 16xx, RTX 20xx (Turing) | 7.5 | `-arch=sm_75` |
+| RTX 30xx / 40xx | 8.6 / 8.9 | `-arch=sm_86` / `-arch=sm_89` |
+
+```bash
+nvcc -O3 -arch=sm_61 -o seedhunt-gpu seedhunt-gpu.cu      # GTX 1070, CUDA 11.8
+nvcc -O3 -arch=sm_75 -o seedhunt-gpu seedhunt-gpu.cu      # this laptop
+```
+
+One binary for several cards:
+
+```bash
+nvcc -O3 -gencode arch=compute_61,code=sm_61 -gencode arch=compute_75,code=sm_75 \
+     -o seedhunt-gpu seedhunt-gpu.cu
+```
+
+Keep `english.txt` next to the binary (or point at it with `--wordlist`).
+
+The prebuilt `seedhunt-gpu` in this folder links the CUDA runtime statically, so it runs with no
+`LD_LIBRARY_PATH` and no CUDA installation. If you build where CUDA lives in a non-standard place,
+add the static runtime the same way:
+
+```bash
+clang++ -x cuda --cuda-path=$CUDA --cuda-gpu-arch=sm_75 -O3 -o seedhunt-gpu seedhunt-gpu.cu \
+        -x none $CUDA/lib/libcudart_static.a -lpthread -ldl -lrt
+```
+
+## Run
+
+```bash
+./seedhunt-gpu                  # search, resumes from seedhuntgpu.state
+./seedhunt-gpu --reset          # start over
+./seedhunt-gpu --selftest       # print crypto test vectors
+./seedhunt-gpu --verify "twelve words here"
+./seedhunt-gpu --target HEX40   # check a different wallet (40 hex chars of its hash160)
+./seedhunt-gpu --chunk N        # candidates per launch (default 4M)
+./seedhunt-gpu --no-filter      # derive every phrase instead of screening first
+```
+
+Ctrl-C stops after the current batch and saves progress; rerunning continues.
+
+While it runs, one line redraws in place, exactly like the CPU build:
+
+```
+2285895680 guesses | 9344429 phrases/s | 0.000000000000000000000000000042% checked | 1 in 2.4e+30 | run 0:00:14
+```
+
+It drops fields when the terminal is narrow, and keeps only the percent at 44 columns or less.
+On exit you get the same numbers one last time plus the percent of the whole space:
+
+```
+space checked: 0.000000000000000000000000000042%  (1 in 2.4e+30)  |  2285895680 of 2048^12 = 5.44e39 phrases
+```
+
+
+## How it runs fast
+
+Two phases per batch, because the two halves of the work have very different costs:
+
+1. **Screen** (`screen_kernel`) — one thread per candidate, builds the 12 words and does the
+   Electrum version-prefix hash (4 SHA-512 compressions). Only about 1 phrase in 241 passes.
+   This kernel is deliberately small so it runs at high occupancy: **~9.1 M phrases/s**.
+2. **Derive** (`derive_kernel`) — full PBKDF2 + BIP32 + secp256k1 pipeline, run only for the
+   phrases that passed, with no divergence between threads: **~38 k seeds/s**.
+
+Doing both in one kernel was 25x slower, because a warp sits idle whenever its single passing
+lane grinds through 4096 PBKDF2 compressions, and the combined kernel is too big for the
+instruction cache.
+
+Screening is worth it here: 241 phrases (9.1 M/s = 27 us of work) to avoid one full derivation.
+Deriving every phrase instead (`--no-filter`) tops out at 56 k phrases/s.
+
+## Measured
+
+NVIDIA T500 laptop GPU (14 SMs, compute 7.5), CUDA 12.9 ptxas, sm_75:
+
+| mode | rate | full seed tests/s |
+|---|---|---|
+| two-phase (default) | 9.07 M phrases/s | **37,600/s** |
+| derive every phrase | 56 k phrases/s | 56,000/s (but 240/241 of them are phrases Electrum would reject) |
+
+`seedhunt-cpu` with the version filter does ~2,160 full seed tests/s on this machine's i7-1185G7,
+so the GPU is about **17x faster**. A GTX 1070 has 1,920 cores against this T500's 896 at higher
+clocks, so expect roughly 2-3x these numbers (not measured here).
+
+## Correctness
+
+`./seedhunt-gpu --selftest` checks, on the GPU:
+
+- `sha512("abc")`, `sha256("abc")`, `ripemd160("abc")`
+- `pubkey(1) = G`, `pubkey(2) = 2G`
+- `legal winner thank year wave sausage worth useful legal winner thank yellow` →
+  hash160 `30328d69…` (same value as the independent CPU and Python implementations)
+
+End-to-end: a phrase predicted from the RNG stream (`--master 999`, candidate 433) was set as
+`--target` and the GPU found it in under a second.
+
+## Caveats
+
+- Recovering a genuinely random 12-word seed is still hopeless at 5.44e39 combinations; this is
+  the tool that finds it in seconds if a hint ever narrows the space.
+- Only the first receive address (`m/84'/0'/0'/0/0`) is compared.
+- `--master N` fixes the sampling seed, which makes runs reproducible (used by the tests).
