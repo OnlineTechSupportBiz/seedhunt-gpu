@@ -40,6 +40,30 @@ nvcc -O3 -gencode arch=compute_61,code=sm_61 -gencode arch=compute_75,code=sm_75
 
 Keep `english.txt` next to the binary (or point at it with `--wordlist`).
 
+### Windows 11
+
+The same `.cu` file builds on Windows 11 with nvcc. On sm_61 cards nvcc hands the C++ half to MSVC,
+so the C++ build tools have to be present:
+
+1. Install the **Visual Studio Installer 2022** and select **Desktop development with C++**
+   (the "C++ build tools" workload). MSVC is what nvcc uses as its host compiler.
+2. Add the folder containing `cl.exe` to `PATH`. It lives under
+   `C:\Program Files\Microsoft Visual Studio\2022\<edition>\VC\Tools\MSVC\<version>\bin\Hostx64\x64`,
+   e.g.
+
+```
+set PATH=C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207\bin\Hostx64\x64;%PATH%
+```
+
+3. Build from a normal Command Prompt (or an "x64 Native Tools" prompt):
+
+```
+nvcc -O3 -arch=sm_61 -o seedhunt-gpu.exe seedhunt-gpu.cu
+```
+
+`nvcc` picks up `cl.exe` from `PATH`; if it reports `Cannot find compiler 'cl.exe' in PATH`, the
+version folder above is wrong — open `...\VC\Tools\MSVC` and use the folder name you see there.
+
 The prebuilt `seedhunt-gpu` in this folder links the CUDA runtime statically, so it runs with no
 `LD_LIBRARY_PATH` and no CUDA installation. If you build where CUDA lives in a non-standard place,
 add the static runtime the same way:

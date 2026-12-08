@@ -23,9 +23,15 @@
 #include <stdint.h>
 #include <time.h>
 #include <signal.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#else
 #include <unistd.h>
 #include <sys/ioctl.h>
 #include <termios.h>
+#endif
 #include <cuda_runtime.h>
 
 #define NWORDS 2048
@@ -861,9 +867,18 @@ static void fmt_elapsed(double sec, char *out, size_t n) {
 }
 
 static int term_width(void) {
+#ifdef _WIN32
+    CONSOLE_SCREEN_BUFFER_INFO csbi;
+    if (GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &csbi)) {
+        int w = csbi.srWindow.Right - csbi.srWindow.Left + 1;
+        if (w > 0) return w;
+    }
+    return 80;
+#else
     struct winsize w;
     if (ioctl(1, TIOCGWINSZ, &w) == 0 && w.ws_col > 0) return w.ws_col;
     return 80;
+#endif
 }
 
 /* overwrite the previous status line in place */
@@ -876,8 +891,14 @@ static void status_line(const char *text) {
 }
 
 static double now_sec(void) {
+#ifdef _WIN32
+    LARGE_INTEGER f, c;
+    QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c);
+    return (double)c.QuadPart / (double)f.QuadPart;
+#else
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec + ts.tv_nsec * 1e-9;
+#endif
 }
 
 static int state_load(void) {
@@ -1060,7 +1081,7 @@ int main(int argc, char **argv) {
             double el = now_sec() - t0;
             double rate = el > 0 ? (double)(ATTEMPTS - a_start) / el : 0.0;
             double pct = (double)ATTEMPTS / 5.4445e37;       /* percent of 2048^12 */
-            char ps[64], es[32], full[256], mid[256], small[256], tiny[64];
+            char ps[64], es[32], full[256], mid[256], small[256], tiny[80];
             fmt_pct(pct, ps, sizeof ps);
             fmt_elapsed(el, es, sizeof es);
             double inv = pct > 0 ? 100.0 / pct : 0.0;
