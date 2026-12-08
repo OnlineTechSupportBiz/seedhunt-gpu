@@ -1035,7 +1035,12 @@ int main(int argc, char **argv) {
     signal(SIGINT, on_sigint);
     signal(SIGTERM, on_sigint);
 
-    printf("target   : bc1q9cw623fgvxxkgyn4cy2gqujtc0z7dv2w2v8qq3\n");
+    {
+        char th[64];
+        hexstr(TARGET, 20, th);
+        printf("target   : %s%s\n", th,
+               target_hex ? "" : "  (bc1q9cw623fgvxxkgyn4cy2gqujtc0z7dv2w2v8qq3)");
+    }
     printf("state    : %s (resuming at %llu guesses)\n", STATE_PATH, (unsigned long long)ATTEMPTS);
     printf("space    : 2048^12/241 ~ 2.26e37 valid Electrum seeds\n");
     printf("Ctrl-C to stop; run the same command to resume.\n\n");
