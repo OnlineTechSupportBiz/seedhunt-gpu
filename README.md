@@ -38,6 +38,94 @@ nvcc -O3 -gencode arch=compute_61,code=sm_61 -gencode arch=compute_75,code=sm_75
      -o seedhunt-gpu seedhunt-gpu.cu
 ```
 
+### Ubuntu without root: a minimal toolkit
+
+The full CUDA installer is ~4 GB and wants root. With the driver already installed, all this
+program needs is `nvcc` plus the runtime headers and `libcudart_static.a`, which is about 80 MB of
+debs unpacked into your home directory. Nothing is registered with `apt`, so an existing CUDA
+install (an LLM stack pinned to 11.8, say) stays exactly as it is, and the two can sit side by side.
+
+| card | arch | toolkit | deb repo |
+|---|---|---|---|
+| T500, GTX 16xx, RTX 20xx and newer | sm_75 | CUDA 12.9 | `ubuntu2404` |
+| GTX 1070 / 1080 (Pascal) | sm_61 | CUDA 11.8 | `ubuntu2204` |
+
+Package names carry the version twice (`cuda-nvcc-12-9_12.9.86-1`); list the directory to get the
+current suffixes if a download 404s:
+
+```bash
+curl -s https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/ \
+  | grep -oE 'cuda-(nvcc|cudart|cudart-dev|driver-dev|crt|nvvm|cccl)-12-9[^"]*\.deb' | sort -u
+```
+
+**CUDA 12.9 for sm_75** (what this laptop uses):
+
+```bash
+base=https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64
+mkdir -p $HOME/.local /tmp/cudadeb && cd /tmp/cudadeb
+for f in cuda-nvcc-12-9_12.9.86-1 cuda-crt-12-9_12.9.86-1 cuda-nvvm-12-9_12.9.86-1 \
+         cuda-cudart-12-9_12.9.79-1 cuda-cudart-dev-12-9_12.9.79-1 \
+         cuda-driver-dev-12-9_12.9.79-1 cuda-cccl-12-9_12.9.27-1; do
+    curl -sLO $base/${f}_amd64.deb
+    dpkg-deb -x ${f}_amd64.deb $HOME/.local
+done
+ln -sfn $HOME/.local/usr/local/cuda-12.9 $HOME/.local/cuda
+$HOME/.local/cuda/bin/nvcc --version     # release 12.9, V12.9.86
+```
+
+The debs keep their `usr/local/cuda-X.Y` layout, so unpacking both toolkits into the same
+`$HOME/.local` puts them side by side without touching each other.
+
+**CUDA 11.8 for sm_61** (Pascal; the line LLM stacks still use on those cards):
+
+```bash
+base=https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64
+mkdir -p $HOME/.local /tmp/cudadeb && cd /tmp/cudadeb
+for f in cuda-nvcc-11-8_11.8.89-1 cuda-cudart-11-8_11.8.89-1 cuda-cudart-dev-11-8_11.8.89-1 \
+         cuda-driver-dev-11-8_11.8.89-1 cuda-cccl-11-8_11.8.89-1; do
+    curl -sLO $base/${f}_amd64.deb
+    dpkg-deb -x ${f}_amd64.deb $HOME/.local
+done
+ln -sfn $HOME/.local/usr/local/cuda-11.8 $HOME/.local/cuda-11.8
+$HOME/.local/cuda-11.8/bin/nvcc --version   # release 11.8, V11.8.89
+```
+
+Two wrinkles with 11.8, both verified here on Ubuntu 24.04:
+
+- Its `.deb` set has no separate `crt` or `nvvm` package (they are new in 12.x), so the list above is
+  three debs shorter.
+- `nvcc` 11.8 accepts a host compiler up to **gcc 11**. Ubuntu 24.04 ships gcc 13, which gives
+
+  ```
+  #error -- unsupported GNU version! gcc versions later than 11 are not supported!
+  ```
+
+  Install gcc 11 alongside and point `nvcc` at it. `-allow-unsupported-compiler` is not a real fix:
+  it silences that check and then glibc 2.39's headers fail on `_Float32`.
+
+  ```bash
+  sudo apt install gcc-11 g++-11        # 22.04 already has 11, so this is 24.04 only
+  ~/.local/cuda-11.8/bin/nvcc -O3 -arch=sm_61 -ccbin g++-11 -o seedhunt-gpu seedhunt-gpu.cu
+  ```
+
+CUDA 12.9 still compiles `-arch=sm_61` (with a "deprecated GPU target" warning), so on a Pascal box
+you only need 11.8 when the rest of your stack is pinned to it, as LLM runtimes usually are. Both
+paths are verified: 12.9 with system gcc 13 on sm_75, 11.8 with gcc-11 on sm_61.
+
+Then build as usual — `~/.local/cuda/bin/nvcc -O3 -arch=sm_75 -o seedhunt-gpu seedhunt-gpu.cu` — or
+name the prefix directly (`~/.local/cuda-11.8/bin/nvcc ... -ccbin g++-11`) when you keep both.
+
+Want one binary for both cards? Add PTX so a Pascal build also runs on newer hardware, where the
+driver JITs it:
+
+```bash
+~/.local/cuda-11.8/bin/nvcc -O3 -gencode arch=compute_61,code=[sm_61,compute_61] \
+    -ccbin g++-11 -o seedhunt-gpu seedhunt-gpu.cu
+```
+
+Sizes, if you care: 12.9 downloads 81 MB and unpacks to 345 MB; 11.8 downloads 44 MB and unpacks to
+179 MB. Delete the `_amd64.deb` files afterwards.
+
 Keep `english.txt` next to the binary (or point at it with `--wordlist`).
 
 ### Windows 11

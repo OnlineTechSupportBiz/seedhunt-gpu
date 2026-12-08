@@ -41,7 +41,6 @@
 __device__ char            g_word[NWORDS][12];
 __device__ uint8_t         g_wlen[NWORDS];
 __device__ uint8_t         g_target[20];
-__device__ unsigned long long g_done;          /* candidates finished this launch */
 __device__ unsigned long long g_found;         /* 0 = none, else 1 */
 __device__ char            g_found_phrase[256];
 __device__ uint32_t        g_tab[86][7][16];   /* [window][j-1] = j*8^window*G, affine */
@@ -755,7 +754,6 @@ __global__ void screen_kernel(uint64_t master, unsigned long long base, unsigned
             if (slot < cap) hits[slot] = base + k;
         }
     }
-    atomicAdd(&g_done, count < stride ? count : 0ULL);
 }
 
 /* phase 2: full derivation for the phrases phase 1 accepted */
@@ -1046,8 +1044,6 @@ int main(int argc, char **argv) {
     unsigned long long a_start = ATTEMPTS;
     cudaStream_t ps;
     ck(cudaStreamCreate(&ps), "stream");
-    void *p_done = NULL;
-    ck(cudaGetSymbolAddress(&p_done, g_done), "done sym");
 
     unsigned int cap = (unsigned int)(chunk / 120 + 4096);
     unsigned long long *d_hits = NULL;
@@ -1058,7 +1054,6 @@ int main(int argc, char **argv) {
     int blocks = prop.multiProcessorCount * 32;
 
     while (!STOP) {
-        ck(cudaMemsetAsync(p_done, 0, sizeof(uint64_t), 0), "memset");
         unsigned long long found = 0;
         if (use_filter) {
             ck(cudaMemsetAsync(d_nhits, 0, sizeof(unsigned int), 0), "nhits");
