@@ -42,6 +42,7 @@ __device__ char            g_word[NWORDS][12];
 __device__ uint8_t         g_wlen[NWORDS];
 __device__ uint8_t         g_target[20];
 __device__ int             g_distinct;        /* 1 = the 12 words of a phrase all differ */
+__device__ int             g_seedtype;        /* 0 any(standard+segwit) 1 standard 2 segwit 3 2fa 4 2fa_segwit */
 __device__ unsigned long long g_found;         /* 0 = none, else 1 */
 __device__ char            g_found_phrase[256];
 __device__ uint32_t        g_tab[86][7][16];   /* [window][j-1] = j*8^window*G, affine */
@@ -737,12 +738,23 @@ __device__ __forceinline__ int build_phrase(uint64_t master, unsigned long long 
 }
 
 /* Electrum version check: HMAC-SHA512("Seed version", phrase) starts with 01 or 100 */
+/* which wallet type the phrase's version tag says it came from:
+ *   0 = not an Electrum seed, 1 = standard "01", 2 = segwit "100", 3 = 2fa "101", 4 = 2fa_segwit "102" */
+__device__ __forceinline__ int seed_type_of(const uint8_t *d) {
+    if (d[0] == 0x01) return 1;
+    if (d[0] == 0x10) return 2 + ((d[1] >> 4) & 3);   /* 0x100 -> 2, 0x101 -> 3, 0x102 -> 4 */
+    return 0;
+}
+
 __device__ __noinline__ int electrum_valid(const uint8_t *phrase, int plen) {
     uint64_t is[8], os[8];
     hmac512_key_states((const uint8_t *)"Seed version", 12, is, os);
     uint8_t d[64];
     hmac512_states(is, os, phrase, plen, d);
-    return (d[0] == 0x01) || (d[0] == 0x10 && (d[1] >> 4) == 0x00);
+    int t = seed_type_of(d);
+    int want = g_seedtype;
+    if (want == 0) return (t == 1) | (t == 2);        /* any standard or segwit seed */
+    return t == want;
 }
 
 /* ================================================================ search kernels */
@@ -798,7 +810,11 @@ __global__ void derive_all_kernel(uint64_t master, unsigned long long base, unsi
 
 /* run one phrase through the whole pipeline, print it */
 __global__ void one_phrase_kernel(const uint8_t *phrase, int plen, uint8_t *out20, int *valid) {
-    *valid = electrum_valid(phrase, plen);
+    uint64_t is[8], os[8];
+    hmac512_key_states((const uint8_t *)"Seed version", 12, is, os);
+    uint8_t d[64];
+    hmac512_states(is, os, phrase, plen, d);
+    *valid = seed_type_of(d);                        /* 0 = not an Electrum seed */
     phrase_hash160(phrase, plen, out20);
 }
 
@@ -856,6 +872,13 @@ typedef struct {
 } state_t;
 #define STATE_MAGIC 0x47505531ULL
 static const char *STATE_PATH = "seedhuntgpu.state";
+
+static const char *TYPE_NAMES[] = { "standard+segwit", "standard", "segwit", "2fa", "2fa_segwit" };
+
+/* fraction of random phrases whose version tag matches the requested wallet type */
+static double accept_frac(int t) {
+    return t == 0 ? 17.0 / 4096.0 : (t == 1 ? 1.0 / 256.0 : 1.0 / 4096.0);
+}
 
 /* phrases this build can produce: 2048^12, or 2048*2047*...*2037 when the words must differ */
 static double SPACE;
@@ -970,7 +993,7 @@ static void hexstr(const uint8_t *b, int n, char *out) {
 int main(int argc, char **argv) {
     const char *verify = NULL, *target_hex = NULL, *wordlist = "english.txt";
     unsigned long long chunk = 1ULL << 21;
-    int reset = 0, selftest = 0, use_filter = 1, distinct = 1;
+    int reset = 0, selftest = 0, use_filter = 1, distinct = 1, seedtype = 0;
     unsigned long long fixed_master = 0;
 
     for (int i = 1; i < argc; i++) {
@@ -981,6 +1004,15 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--target") && i + 1 < argc) target_hex = argv[++i];
         else if (!strcmp(argv[i], "--repeat")) distinct = 0;
         else if (!strcmp(argv[i], "--distinct")) distinct = 1;
+        else if (!strcmp(argv[i], "--type") && i + 1 < argc) {
+            const char *t = argv[++i];
+            if (!strcmp(t, "any")) seedtype = 0;
+            else if (!strcmp(t, "standard")) seedtype = 1;
+            else if (!strcmp(t, "segwit")) seedtype = 2;
+            else if (!strcmp(t, "2fa")) seedtype = 3;
+            else if (!strcmp(t, "2fa_segwit")) seedtype = 4;
+            else { fprintf(stderr, "--type takes any|standard|segwit|2fa|2fa_segwit\n"); return 1; }
+        }
         else if (!strcmp(argv[i], "--wordlist") && i + 1 < argc) wordlist = argv[++i];
         else if (!strcmp(argv[i], "--chunk") && i + 1 < argc) chunk = strtoull(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--master") && i + 1 < argc) fixed_master = strtoull(argv[++i], NULL, 10);
@@ -1001,6 +1033,7 @@ int main(int argc, char **argv) {
     if (!load_words(wordlist)) return 1;
     ck(cudaMemcpyToSymbol(g_target, TARGET, 20), "target");
     ck(cudaMemcpyToSymbol(g_distinct, &distinct, sizeof distinct), "distinct");
+    ck(cudaMemcpyToSymbol(g_seedtype, &seedtype, sizeof seedtype), "seedtype");
     SPACE = space_phrases(distinct);
 
     setup_table<<<1, 1>>>();
@@ -1040,7 +1073,7 @@ int main(int argc, char **argv) {
         ck(cudaMemcpy(&valid, dv, 4, cudaMemcpyDeviceToHost), "cv");
         char s[64]; hexstr(h, 20, s);
         printf("phrase : %s\n", verify);
-        printf("valid  : %s\n", valid ? "yes (Electrum seed)" : "no");
+        printf("type   : %s\n", valid ? TYPE_NAMES[valid] : "not an Electrum seed");
         printf("hash160: %s\n", s);
         printf("match  : %s\n", memcmp(h, TARGET, 20) == 0 ? "YES" : "no");
         return 0;
@@ -1066,8 +1099,9 @@ int main(int argc, char **argv) {
                target_hex ? "" : "  (bc1q9cw623fgvxxkgyn4cy2gqujtc0z7dv2w2v8qq3)");
     }
     printf("state    : %s (resuming at %llu guesses)\n", STATE_PATH, (unsigned long long)ATTEMPTS);
-    printf("space    : %.4g phrases (%s), %.2g after the 1/241 version check\n",
-           SPACE, distinct ? "no repeated words" : "words may repeat", SPACE / 241.0);
+    printf("space    : %.4g phrases (%s), %.2g reachable seeds after the %s check (1 phrase in %.0f)\n",
+           SPACE, distinct ? "no repeated words" : "words may repeat",
+           SPACE * accept_frac(seedtype), TYPE_NAMES[seedtype], 1.0 / accept_frac(seedtype));
     printf("Ctrl-C to stop; run the same command to resume.\n\n");
 
     double t0 = now_sec();
