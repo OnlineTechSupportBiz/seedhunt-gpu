@@ -146,8 +146,13 @@ set PATH=C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\1
 3. Build from a normal Command Prompt (or an "x64 Native Tools" prompt):
 
 ```
-nvcc -O3 -arch=sm_61 -o seedhunt-gpu.exe seedhunt-gpu.cu
+nvcc -O3 -arch=sm_61 -allow-unsupported-compiler -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH -o seedhunt-gpu seedhunt-gpu.cu
 ```
+
+The two extra flags are for CUDA 11.8 paired with a newer Visual Studio 2022 toolset, which is the
+combination you get today: `-allow-unsupported-compiler` stops nvcc 11.8 rejecting the newer MSVC,
+and `-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH` stops the STL headers failing the same check. With a
+toolset the toolkit officially supports (or CUDA 12.x) the plain command works.
 
 `nvcc` picks up `cl.exe` from `PATH`; if it reports `Cannot find compiler 'cl.exe' in PATH`, the
 version folder above is wrong — open `...\VC\Tools\MSVC` and use the folder name you see there.
