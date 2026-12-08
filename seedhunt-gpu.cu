@@ -41,6 +41,7 @@
 __device__ char            g_word[NWORDS][12];
 __device__ uint8_t         g_wlen[NWORDS];
 __device__ uint8_t         g_target[20];
+__device__ int             g_distinct;        /* 1 = the 12 words of a phrase all differ */
 __device__ unsigned long long g_found;         /* 0 = none, else 1 */
 __device__ char            g_found_phrase[256];
 __device__ uint32_t        g_tab[86][7][16];   /* [window][j-1] = j*8^window*G, affine */
@@ -715,8 +716,19 @@ __device__ __forceinline__ int build_phrase(uint64_t master, unsigned long long 
     rng_t rng;
     rng_seed(&rng, master, idx);
     int plen = 0;
+    uint32_t used[12];
     for (int w = 0; w < 12; w++) {
         uint32_t wi = (uint32_t)(rng_next(&rng) & 0x7FF);
+        if (g_distinct) {
+            /* keep drawing until this word is not already in the phrase */
+            int dup;
+            do {
+                dup = 0;
+                for (int j = 0; j < w; j++) if (used[j] == wi) { dup = 1; break; }
+                if (dup) wi = (uint32_t)(rng_next(&rng) & 0x7FF);
+            } while (dup);
+        }
+        used[w] = wi;
         if (w) phrase[plen++] = ' ';
         uint8_t L = g_wlen[wi];
         for (int c = 0; c < L; c++) phrase[plen++] = (uint8_t)g_word[wi][c];
@@ -845,6 +857,14 @@ typedef struct {
 #define STATE_MAGIC 0x47505531ULL
 static const char *STATE_PATH = "seedhuntgpu.state";
 
+/* phrases this build can produce: 2048^12, or 2048*2047*...*2037 when the words must differ */
+static double SPACE;
+static double space_phrases(int distinct) {
+    double n = 1.0;
+    for (int i = 0; i < 12; i++) n *= distinct ? (2048.0 - i) : 2048.0;
+    return n;
+}
+
 static uint8_t TARGET[20] = { 0x2e,0x1d,0xa5,0x45,0x28,0x61,0x8d,0x64,0x12,0x75,
                               0xc1,0x14,0x80,0x72,0x4b,0xc3,0xc5,0xe6,0xb1,0x4e };
 static uint64_t MASTER, NEXT_INDEX, ATTEMPTS;
@@ -950,7 +970,7 @@ static void hexstr(const uint8_t *b, int n, char *out) {
 int main(int argc, char **argv) {
     const char *verify = NULL, *target_hex = NULL, *wordlist = "english.txt";
     unsigned long long chunk = 1ULL << 21;
-    int reset = 0, selftest = 0, use_filter = 1;
+    int reset = 0, selftest = 0, use_filter = 1, distinct = 1;
     unsigned long long fixed_master = 0;
 
     for (int i = 1; i < argc; i++) {
@@ -959,6 +979,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--reset")) reset = 1;
         else if (!strcmp(argv[i], "--no-filter")) use_filter = 0;
         else if (!strcmp(argv[i], "--target") && i + 1 < argc) target_hex = argv[++i];
+        else if (!strcmp(argv[i], "--repeat")) distinct = 0;
+        else if (!strcmp(argv[i], "--distinct")) distinct = 1;
         else if (!strcmp(argv[i], "--wordlist") && i + 1 < argc) wordlist = argv[++i];
         else if (!strcmp(argv[i], "--chunk") && i + 1 < argc) chunk = strtoull(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--master") && i + 1 < argc) fixed_master = strtoull(argv[++i], NULL, 10);
@@ -978,6 +1000,8 @@ int main(int argc, char **argv) {
     }
     if (!load_words(wordlist)) return 1;
     ck(cudaMemcpyToSymbol(g_target, TARGET, 20), "target");
+    ck(cudaMemcpyToSymbol(g_distinct, &distinct, sizeof distinct), "distinct");
+    SPACE = space_phrases(distinct);
 
     setup_table<<<1, 1>>>();
     ck(cudaDeviceSynchronize(), "setup_table");
@@ -1042,7 +1066,8 @@ int main(int argc, char **argv) {
                target_hex ? "" : "  (bc1q9cw623fgvxxkgyn4cy2gqujtc0z7dv2w2v8qq3)");
     }
     printf("state    : %s (resuming at %llu guesses)\n", STATE_PATH, (unsigned long long)ATTEMPTS);
-    printf("space    : 2048^12/241 ~ 2.26e37 valid Electrum seeds\n");
+    printf("space    : %.4g phrases (%s), %.2g after the 1/241 version check\n",
+           SPACE, distinct ? "no repeated words" : "words may repeat", SPACE / 241.0);
     printf("Ctrl-C to stop; run the same command to resume.\n\n");
 
     double t0 = now_sec();
@@ -1080,7 +1105,7 @@ int main(int argc, char **argv) {
         {
             double el = now_sec() - t0;
             double rate = el > 0 ? (double)(ATTEMPTS - a_start) / el : 0.0;
-            double pct = (double)ATTEMPTS / 5.4445e37;       /* percent of 2048^12 */
+            double pct = (double)ATTEMPTS / (SPACE / 100.0);   /* percent of the reachable space */
             char ps[64], es[32], full[256], mid[256], small[256], tiny[80];
             fmt_pct(pct, ps, sizeof ps);
             fmt_elapsed(el, es, sizeof es);
@@ -1107,10 +1132,10 @@ int main(int argc, char **argv) {
     double el = now_sec() - t0;
     {
         char ps[64];
-        double pct = (double)ATTEMPTS / 5.4445e37;
+        double pct = (double)ATTEMPTS / (SPACE / 100.0);
         fmt_pct(pct, ps, sizeof ps);
-        printf("\nspace checked: %s%%  (1 in %.1e)  |  %llu of 2048^12 = 5.44e39 phrases\n",
-               ps, pct > 0 ? 100.0 / pct : 0.0, (unsigned long long)ATTEMPTS);
+        printf("\nspace checked: %s%%  (1 in %.1e)  |  %llu of %.3g phrases\n",
+               ps, pct > 0 ? 100.0 / pct : 0.0, (unsigned long long)ATTEMPTS, SPACE);
     }
     printf("\nstopped after %.0f s, %llu guesses this run (%.0f/s), %llu total\n",
            el, (unsigned long long)(ATTEMPTS - a_start),

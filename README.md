@@ -175,10 +175,31 @@ clang++ -x cuda --cuda-path=$CUDA --cuda-gpu-arch=sm_75 -O3 -o seedhunt-gpu seed
 ./seedhunt-gpu --verify "twelve words here"
 ./seedhunt-gpu --target HEX40   # check a different wallet (40 hex chars of its hash160)
 ./seedhunt-gpu --chunk N        # candidates per launch (default 4M)
+./seedhunt-gpu --repeat         # allow the same word twice in one phrase
+./seedhunt-gpu --distinct       # require 12 different words (the default)
 ./seedhunt-gpu --no-filter      # derive every phrase instead of screening first
 ```
 
 Ctrl-C stops after the current batch and saves progress; rerunning continues.
+
+### Repeated words: on or off
+
+By default the 12 words of a phrase are all different, so `abandon abandon …` never comes up. That
+shrinks the search space by 3.2 %, from 2048^12 = 5.44e39 phrases to 2048·2047·…·2037 = 5.27e39, and
+costs nothing in speed (measured: same phrases/s either way — a duplicate index turns up in 3.2 % of
+draws and gets redrawn).
+
+It does, however, make a slice of real seeds unreachable: Electrum's own `make_seed` encodes entropy
+as base-2048 digits, so a genuine seed can contain the same word twice —
+
+```bash
+./seedhunt-gpu --repeat         # search everything Electrum can produce
+./seedhunt-gpu --verify "gas join join robot pause shock tell boy parent envelope mother seminar"
+```
+
+That phrase is a valid Electrum seed; `--distinct` builds can never find it, `--repeat` builds do
+(both checked here against the same `--target`). Roughly 1 seed in 31 contains a repeated word, so
+use `--repeat` unless you know the seed has 12 different words.
 
 While it runs, one line redraws in place, exactly like the CPU build:
 
@@ -190,7 +211,7 @@ It drops fields when the terminal is narrow, and keeps only the percent at 44 co
 On exit you get the same numbers one last time plus the percent of the whole space:
 
 ```
-space checked: 0.000000000000000000000000000042%  (1 in 2.4e+30)  |  2285895680 of 2048^12 = 5.44e39 phrases
+space checked: 0.000000000000000000000000000042%  (1 in 2.4e+30)  |  2285895680 of 5.27e+39 phrases
 ```
 
 
