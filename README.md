@@ -183,7 +183,7 @@ clang++ -x cuda --cuda-path=$CUDA --cuda-gpu-arch=sm_75 -O3 -o seedhunt-gpu seed
 
 Ctrl-C stops after the current batch and saves progress; rerunning continues.
 
-### Wallet type: the 1-in-241 filter
+### Wallet type filter
 
 Electrum stores no checksum in a seed. Instead it hashes the phrase with a fixed key and demands the
 digest start with a tag that names the wallet type:
@@ -195,7 +195,7 @@ digest start with a tag that names the wallet type:
 | `101` | 2FA (TrustedCoin) | 1 in 4096 |
 | `102` | 2FA segwit | 1 in 4096 |
 
-1/256 + 1/4096 = 17/4096, which is the 1-in-241 the README quotes. Every other phrase is not a seed
+1/256 + 1/4096 = 17/4096, which is the 1-in-241 quoted below. Every other phrase is not a seed
 at all, so a one-microsecond hash rules it out before the 0.4 ms derivation.
 
 If you know which wallet the seed came from, say so and the screen stops deriving the other types:
