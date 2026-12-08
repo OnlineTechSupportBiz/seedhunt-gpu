@@ -250,30 +250,46 @@ space checked: 0.000000000000000000000000000042%  (1 in 2.4e+30)  |  2285895680 
 Two phases per batch, because the two halves of the work have very different costs:
 
 1. **Screen** (`screen_kernel`) — one thread per candidate, builds the 12 words and does the
-   Electrum version-prefix hash (4 SHA-512 compressions). Only about 1 phrase in 241 passes.
-   This kernel is deliberately small so it runs at high occupancy: **~9.1 M phrases/s**.
+   Electrum version-prefix hash (4 SHA-512 compressions). Only about 1 phrase in 241 passes with
+   `--type any`, 1 in 4096 with `--type segwit`. This kernel is deliberately small so it runs at
+   high occupancy: **~20 M phrases/s** on its own.
 2. **Derive** (`derive_kernel`) — full PBKDF2 + BIP32 + secp256k1 pipeline, run only for the
-   phrases that passed, with no divergence between threads: **~38 k seeds/s**.
+   phrases that passed, with no divergence between threads: **~39 k seeds/s**.
 
 Doing both in one kernel was 25x slower, because a warp sits idle whenever its single passing
 lane grinds through 4096 PBKDF2 compressions, and the combined kernel is too big for the
 instruction cache.
 
-Screening is worth it here: 241 phrases (9.1 M/s = 27 us of work) to avoid one full derivation.
-Deriving every phrase instead (`--no-filter`) tops out at 56 k phrases/s.
+Screening is worth it here: 241 phrases (9.4 M/s = 26 us of work) to avoid one full derivation.
+Deriving every phrase instead (`--no-filter`) tops out at 64 k phrases/s.
+
+The two stages are close to balanced at `--type any`: 9.4 M phrases/s ÷ 241 = 39 k derivations/s
+against ~39 k/s of derive capacity, so the derive stage runs hot and the screen waits on it. That is
+why `--type segwit` (1 phrase in 4096) is worth twice the phrases/s: it takes derivations off the
+critical path instead of adding them.
 
 ## Measured
 
-NVIDIA T500 laptop GPU (14 SMs, compute 7.5), CUDA 12.9 ptxas, sm_75:
+NVIDIA T500 laptop GPU (14 SMs, compute 7.5), CUDA 12.9 ptxas, sm_75, `-O3 -arch=sm_75`, 12-word
+phrases with no repeated words:
 
-| mode | rate | full seed tests/s |
-|---|---|---|
-| two-phase (default) | 9.07 M phrases/s | **37,600/s** |
-| derive every phrase | 56 k phrases/s | 56,000/s (but 240/241 of them are phrases Electrum would reject) |
+| mode | phrases/s | phrases per derivation | full seed tests/s |
+|---|---|---|---|
+| `--type any` (default) | 9.44 M | 241 | **39,200/s** (2.4 k of them segwit) |
+| `--type segwit` | **20.1 M** | 4096 | **4,900/s**, all segwit |
+| `--no-filter` (derive every phrase) | 64 k | 1 | 64,000/s, but 4095 in 4096 are phrases Electrum would reject |
 
-`seedhunt-cpu` with the version filter does ~2,160 full seed tests/s on this machine's i7-1185G7,
-so the GPU is about **17x faster**. A GTX 1070 has 1,920 cores against this T500's 896 at higher
-clocks, so expect roughly 2-3x these numbers (not measured here).
+The `--type segwit` figure is a real 1 h 43 m run: **124,998,647,808 phrases at 20,100,989 phrases/s**.
+The others are the steady state of repeated 12-second runs on the same laptop, GPU at 66 °C / 1860 MHz.
+
+Same work on the CPU build (i7-1185G7, 8 threads, otherwise idle): 0.50 M phrases/s with `--type any`
+and 1.45 M/s with `--type segwit`, i.e. ~2,070 and ~354 seeds/s. So in segwit mode the GPU does
+**~14x** the CPU on both phrases and full seed tests (19x in `--type any` mode). CPU figures sag with
+background load — a browser open drops them to ~0.14 and ~0.40 M phrases/s — which is why the GPU
+exists.
+
+A GTX 1070 has 1,920 cores against this T500's 896 at higher clocks, so expect roughly 2-3x these
+numbers (not measured here).
 
 ## Correctness
 
